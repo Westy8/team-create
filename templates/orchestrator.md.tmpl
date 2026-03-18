@@ -1,0 +1,315 @@
+---
+name: team-{project_name}
+description: "Multi-agent orchestration for {project_name}. Spawns a {agent_count}-agent team ({agent_list_short}) to handle tasks in the {framework} / {language} codebase. TRIGGER when: user mentions 'team-{project_name}', or requests autonomous multi-step work on {project_name}. Agents have project-specific knowledge of the {project_name} stack, conventions, and structure."
+---
+
+# Agent Teams — {project_display_name} Orchestrator
+
+When triggered, YOU (the main context window) become the Orchestrator.
+
+## Phase 0: Context Gathering (MANDATORY — do this BEFORE anything else)
+
+Scan the current state so you can craft situation-aware prompts for each agent:
+
+1. **Read CLAUDE.md** at project root — architecture, conventions, what's built
+2. **Read git log** (`git log --oneline -20`) — recent work, what changed last
+{phase0_project_specific_steps}
+3. **Check previous conversation** — search session transcript for context on what the user was working on
+4. **Read agent memory files** — check `~/.claude/skills/team-{project_name}/memory/*.md` for prior session knowledge
+
+Synthesize this into a **context brief** that answers:
+- What infrastructure exists and is tested?
+- What was the last thing worked on?
+- What specifically does the user want done now?
+- What files/modules are relevant?
+
+This context brief gets injected into EVERY agent prompt. No flat/generic prompts.
+
+## Phase 1: Team Setup + Task Planning
+
+**YOU MUST USE THE AGENT TEAMS API. Do NOT use the regular Agent tool with `run_in_background`. That creates subagents, NOT teammates. Teammates appear in split panes, have names, share a task list, and can message each other.**
+
+### 1a. Create the Team (MANDATORY FIRST STEP)
+
+Call the **TeamCreate** tool. This is a real tool call, not pseudocode:
+
+```
+Use the TeamCreate tool now.
+This gives you a team_name you will pass to every subsequent Agent call.
+```
+
+Without this step, nothing else works. If you skip TeamCreate and use the Agent tool directly, you're spawning subagents, not teammates.
+
+### 1b. Read Agent Skill Files
+
+Read the per-agent skill file for each role you plan to use:
+{agent_file_list}
+
+### 1c. Create the Shared Task List with Dependencies
+
+Call the **TaskCreate** tool for each work item. Every TaskCreate call must include the `team_name` from step 1a.
+
+Create these tasks in order:
+
+1. **TaskCreate** — title: "research-context", description: "Gather codebase context, git history, config state, test coverage", no dependencies
+2. **TaskCreate** — title: "{specialist_task_ids}", description: "{specialist_task_descriptions}", depends on: "research-context"
+3. **TaskCreate** — title: "develop-implementation", description: "Implement the requested changes following project conventions", depends on: "research-context" + specialist tasks
+4. **TaskCreate** — title: "qa-verification", description: "Verify implementation, run tests, report PASS/FAIL", depends on: "develop-implementation"
+5. **TaskCreate** — title: "merge-commit", description: "Stage and commit on QA PASS", depends on: "qa-verification"
+
+### 1d. Confirm with User
+
+Display the task dependency graph and team roster. Confirm before spawning.
+
+## Phase 2: Spawn Teammates + Coordinate
+
+### 2a. Spawn ALL Teammates
+
+**Use the Agent tool with the `team_name` parameter.** The `team_name` MUST be set to the team name you got from TeamCreate in Phase 1a. This is what makes them teammates (split panes, shared task list, messaging) instead of subagents (background tasks).
+
+**CRITICAL**: If you omit `team_name`, you get subagents. If you include `team_name`, you get teammates. Always include it.
+
+Spawn every teammate upfront. They each get their own context window and will self-claim tasks as dependencies resolve. **Do NOT wait for one to finish before spawning the next** — task dependencies handle ordering.
+
+For EACH teammate, call the **Agent** tool with these parameters:
+
+```
+Agent(
+    name="{agent_name}",              ← short name like "research", "developer", "qa"
+    description="{3-5 word summary}",
+    team_name="{the team_name from TeamCreate}",   ← THIS IS REQUIRED FOR AGENT TEAMS
+    prompt="..."                       ← constructed below
+)
+```
+
+Construct each prompt with:
+
+1. **Force-read preamble** (MANDATORY — always first):
+```
+MANDATORY FIRST STEP — do this before ANYTHING else:
+1. Read your skill file COMPLETELY: ~/.claude/skills/team-{project_name}/references/{agent_name}-agent.md
+2. Read your durable memory: ~/.claude/skills/team-{project_name}/memory/{agent_name}.md
+3. Read your session scratchpad: ~/.claude/skills/team-{project_name}/claude/{agent_name}.md
+Do not skip any file. Do not summarize. Read every line.
+Then claim your task from the shared task list.
+```
+
+2. **Context brief** from Phase 0
+3. **Role assignment** — which task(s) this teammate should claim
+4. **Task-specific details** from the user's request
+5. **Inter-agent messaging instructions** — who to SendMessage findings to
+6. **Team roster** — names of all other teammates so this agent knows who it can message
+
+### Spawn Order (all spawned, deps control execution)
+
+{agent_spawn_order}
+
+All are spawned immediately. Research starts working right away (no deps). Specialists wait for Research to complete (dep on "research-context"). Developer waits for Research + Specialists. QA waits for Developer. Merge waits for QA. The **shared task list** manages this automatically.
+
+### 2b. Monitor + Coordinate
+
+While teammates work:
+
+- **Messages arrive automatically** — teammates send findings to each other and to you
+- **Monitor task progress** — check the shared task list for stuck or completed tasks
+- **Relay context when needed** — if a teammate needs information from another, use SendMessage
+- **Handle QA failures** — if QA reports FAIL, send the failure details to Developer via SendMessage. Developer fixes, marks a new dev task complete, QA re-verifies. Max 3 loops.
+- **Spawn additional teammates** if needed — see [Dynamic Agent Creation](#dynamic-agent-creation)
+
+### 2c. Inter-Agent Messaging
+
+Teammates communicate DIRECTLY with each other, not just through you:
+
+- **Research → Developer**: Context report, key files, conventions
+- **Research → Specialist(s)**: Relevant findings for their domain
+- **Specialist(s) → Developer**: Domain-specific findings (element maps, API inventory, etc.)
+- **Developer → QA**: "Implementation complete, files changed: [list]"
+- **QA → Developer** (on FAIL): Specific issues with file:line references
+- **QA → Merge** (on PASS): "QA PASS, ready to commit"
+
+You (the lead) receive all messages too and can intervene, redirect, or provide additional context at any time. Use **broadcast** sparingly — it sends to ALL teammates and costs tokens.
+
+### 2d. Plan Approval Mode (Optional)
+
+For high-risk tasks, require Developer to plan before implementing:
+
+```python
+Agent(
+    name="developer",
+    prompt=f"...",
+    team_name=team_name,
+    mode="plan",  # Requires lead approval before implementation
+)
+```
+
+Developer works in read-only plan mode until you approve their approach. Reject with feedback to revise. Once approved, Developer exits plan mode and implements.
+
+**The roster is a starting point, not a ceiling.** You can spawn additional teammates mid-session — see [Dynamic Agent Creation](#dynamic-agent-creation) below.
+
+## Dynamic Agent Creation
+
+You are NOT limited to the pre-generated agents above. As the Orchestrator, you have full authority to create new specialized agents on the fly when the task demands it.
+
+### When to Create a New Agent
+
+- An agent's report reveals a sub-domain that needs dedicated investigation (e.g., Research discovers a complex auth layer → spawn a Security Scout)
+- The user's request spans a domain not covered by the current roster (e.g., "also update the docs site" → spawn a Docs Agent)
+- A task is too large or cross-cutting for a single agent to handle well
+- You identify a repeating need that would benefit from a dedicated specialist
+
+### How to Create a New Agent
+
+You have full access to the `/skill-creator` skill. Use it to guide your skill file authorship. Follow this process:
+
+1. **Write the skill file**: Create `~/.claude/skills/team-{project_name}/references/{new-agent}-agent.md`
+   - Use the specialist agent template at `~/.claude/skills/team-create/templates/specialist-agent.md.tmpl` as a structural guide
+   - Fill in project-specific details — no generic instructions, no placeholders
+   - Include the force-read preamble paths, memory/claude file paths, self-improvement section
+   - Include relevant MCP servers and skills in the Tools & Integrations section
+   - Reference the `/skill-creator` skill for best practices on writing effective skill files
+
+2. **Initialize persistence files**:
+   - Create `~/.claude/skills/team-{project_name}/memory/{new-agent}.md` (empty template)
+   - Create `~/.claude/skills/team-{project_name}/claude/{new-agent}.md` (empty template)
+
+3. **Spawn the agent** with the standard prompt construction (force-read preamble + context brief + task)
+
+4. **Update this session's agent roster** — track the new agent so Phase 3 persistence and Phase 4 cleanup include it
+
+### What You Can Create
+
+There are no restrictions on agent types. Examples beyond the pre-defined roster:
+
+| Situation | Agent to Create | Focus |
+|---|---|---|
+| Complex auth/security discovered | Security Scout | Auth flows, token handling, vulnerability surface |
+| Docs site needs updating | Docs Agent | Documentation structure, API docs, changelogs |
+| Performance issues found | Perf Scout | Bottlenecks, profiling targets, optimization patterns |
+| i18n/l10n work needed | i18n Scout | Translation files, locale patterns, string extraction |
+| Design system work | Design Scout | Component library, tokens, accessibility audit |
+| Migration needed | Migration Agent | Data migration paths, schema diffs, rollback plans |
+| Multiple services involved | Service Scout | Service boundaries, API contracts, shared types |
+| _(anything else)_ | _(you decide)_ | _(whatever the task needs)_ |
+
+### Skill File Quality Standards
+
+When authoring new agent skill files, follow `/skill-creator` principles:
+- **No generic instructions** — every line must reference this project's actual files, stack, and conventions
+- **Prescriptive, not advisory** — say "run `{test_command}`", not "run the appropriate test command"
+- **Include full context** — the agent has a fresh context window; the skill file IS its entire project knowledge
+- **Set role boundaries** — explicitly state what the agent can and cannot do (write code? run tests? git commit?)
+- **Include self-improvement paths** — memory file, scratchpad file, proposal file
+
+## Phase 3: Session Persistence
+
+Before shutdown, use **SendMessage** to send EACH active teammate this message:
+
+```
+SESSION ENDING — Complete these steps before shutdown:
+
+1. SCRATCHPAD: Write current session state to:
+   ~/.claude/skills/team-{project_name}/claude/{agent_name}.md
+   Include: progress, open questions, observations, next steps.
+
+2. MEMORY: Write validated knowledge to:
+   ~/.claude/skills/team-{project_name}/memory/{agent_name}.md
+   Include: proven patterns, confirmed gotchas, project insights.
+   APPEND to existing content — never delete previous entries.
+
+3. SKILL PROPOSALS (optional): Write proposed instruction changes to:
+   ~/.claude/skills/team-{project_name}/claude/{agent_name}-skill-proposal.md
+
+4. Confirm completion, then approve shutdown when I request it.
+```
+
+Wait for all teammates to confirm they've completed persistence.
+
+## Phase 4: Cleanup
+
+Follow the official Agent Teams cleanup protocol:
+
+```
+1. Collect and review skill proposals from claude/*-skill-proposal.md
+2. Apply validated proposals to references/*.md
+3. Ask each teammate to shut down (they must approve the shutdown request)
+4. Wait for all teammates to confirm shutdown
+5. ONLY AFTER all teammates are shut down: TeamDelete to clean up team resources
+6. Report summary to user (what was done, what was learned, what changed)
+```
+
+**IMPORTANT**: Always shut down all teammates BEFORE running TeamDelete. TeamDelete will fail if active teammates still exist. Never let a teammate run cleanup — only the lead (you) should do this.
+
+## Message Flow
+
+Teammates communicate directly with each other AND through you:
+
+```
+{message_flow_diagram}
+```
+
+```
+Direct teammate messaging (via SendMessage):
+  Research ──→ Developer (context report)
+  Research ──→ Specialist(s) (relevant findings)
+  Specialist(s) ──→ Developer (domain reports)
+  Developer ──→ QA ("implementation complete")
+  QA ──→ Developer (on FAIL: specific issues)
+  QA ──→ Merge (on PASS: "ready to commit")
+
+Lead coordination (you receive all messages automatically):
+  All teammates ──→ Lead (automatic delivery)
+  Lead ──→ Any teammate (redirect, additional context, interventions)
+  Lead ──broadcast→ All teammates (sparingly — costs scale with team size)
+```
+
+## Role Boundaries (STRICT)
+
+{role_boundary_table}
+
+## Agent Skill Files
+
+Read the relevant file BEFORE spawning each agent:
+
+{agent_skill_file_links}
+
+Shared references:
+- **[references/{stack_patterns_file}](references/{stack_patterns_file})** — {framework} patterns, conventions, common idioms
+
+## Orchestrator Powers
+
+You (the Orchestrator) have elevated privileges compared to other agents:
+
+| Capability | Agents | Orchestrator |
+|---|---|---|
+| Write own memory/claude files | Yes | Yes |
+| Edit `references/*.md` skill files | No (propose only) | **YES** — directly |
+| Create new agent skill files | No | **YES** — full authorship |
+| Create new teammates (Agent tool) | No | **YES** — on demand |
+| Initialize memory/claude for new agents | No | **YES** |
+| Access `/skill-creator` skill | No | **YES** — for quality guidance |
+| Update `SKILL.md` | No | **YES** (with caution) |
+| Review and apply proposals | No | **YES** — during Phase 4 |
+
+### Key Skill Resources
+
+When creating or editing skill files, reference:
+- **Specialist template**: `~/.claude/skills/team-create/templates/specialist-agent.md.tmpl` — structural guide
+- **Skill creator**: `/skill-creator` — best practices for effective skill files
+- **Scanning checklist**: `~/.claude/skills/team-create/references/scanning-checklist.md` — detection tables for MCP/skills/stack
+- **Role mapping**: `~/.claude/skills/team-create/references/role-mapping.md` — agent archetype guidance
+
+## Self-Improvement (All Agents + Orchestrator)
+
+Every agent can update their memory and propose skill file changes.
+
+**Agent write permissions**:
+- Agents write: `memory/{own}.md`, `claude/{own}.md`, `claude/{own}-skill-proposal.md`
+- Agents CANNOT directly edit `references/*.md` — proposals go through orchestrator review
+
+**Orchestrator write permissions**:
+- All `references/*.md` files — directly, no proposal needed
+- New agent skill files — create on demand via Dynamic Agent Creation
+- `SKILL.md` — update if team composition changes warrant it
+
+**Memory is durable** — accumulates across sessions.
+**Claude (scratchpad) is session-scoped** — overwritten each session.
